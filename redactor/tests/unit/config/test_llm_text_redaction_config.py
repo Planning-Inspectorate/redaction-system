@@ -118,6 +118,46 @@ def _create_config(**kwargs) -> LLMTextRedactionConfig:
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected_legend"),
+    [
+        (
+            {
+                "must_redact": ["must redact X"],
+                "do_not_redact": ["- do not redact P", "do not redact Q"],
+                "examples": ["example 1"],
+                "extra_sections": {"EdgeCases": ["case A"]},
+            },
+            {
+                "T1": "rule A",
+                "M1": "must redact X",
+                "D1": "do not redact P",
+                "D2": "do not redact Q",
+                "E1": "example 1",
+            },
+        ),
+        ({}, {"T1": "rule A"}),
+    ],
+    ids=["every_section", "only_required_fields"],
+)
+def test_llm_text_redaction_config__get_clause_legend(kwargs, expected_legend):
+    """
+    - Given I have llm redaction config, with or without optional and extra sections
+    - When I call LLMTextRedactionConfig.get_clause_legend
+    - Then each clause ID in the numbered prompt maps to its wording, without any
+      leading list marker, and extra sections are left out
+    """
+    config = _create_config(include_rationale=True, **kwargs)
+
+    legend = config.get_clause_legend()
+
+    assert legend == expected_legend
+    system_prompt = config.create_system_prompt()
+    assert all(
+        f"[{clause_id}] {text}" in system_prompt for clause_id, text in legend.items()
+    )
+
+
 def test_llm_text_redaction_config__default_chunk_settings():
     """
     - Given I create an llm redaction config without chunk settings
