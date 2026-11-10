@@ -408,6 +408,17 @@ class TestInit:
         )
         assert "azure_ad_token" not in client_kwargs
 
+    def test_shares_client_between_analysers(self):
+        with (
+            patch(f"{MODULE}.get_bearer_token_provider"),
+            patch(f"{MODULE}.AzureOpenAI") as mock_azure_openai,
+        ):
+            first = LLMTextAnalyser(LLMTextAnalyserConfig(model="gpt-5.6-luna"))
+            second = LLMTextAnalyser(LLMTextAnalyserConfig(model="gpt-5.6-luna"))
+
+        mock_azure_openai.assert_called_once()
+        assert second.llm is first.llm
+
     def test_shares_limits_with_matching_analysers(self):
         with (
             patch(f"{MODULE}.get_bearer_token_provider"),
