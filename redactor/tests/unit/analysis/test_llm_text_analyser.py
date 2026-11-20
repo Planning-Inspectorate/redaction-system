@@ -28,6 +28,15 @@ from src.types import (
 MODULE = "src.analysis.text"
 
 
+@pytest.fixture(autouse=True)
+def _clear_shared_limits():
+    LLMTextAnalyser._SHARED_LIMITS.clear()
+    LLMTextAnalyser._CLIENT = None
+    yield
+    LLMTextAnalyser._SHARED_LIMITS.clear()
+    LLMTextAnalyser._CLIENT = None
+
+
 class MockLLMChatCompletion:
     def __init__(self, choices, usage):
         self.choices = choices
@@ -373,29 +382,46 @@ def test_invoke_chain_sets_reasoning_effort(
     )
 
 
-def test_init():
-    with (
-        patch(f"{MODULE}.get_bearer_token_provider") as mock_get_token_provider,
-        patch(f"{MODULE}.AzureOpenAI") as mock_azure_openai,
-    ):
-        llm_text_analyser_config = LLMTextAnalyserConfig(
-            model="gpt-5.6-luna",
-            token_rate_limit=2000,
+class TestInit:
+    def test_sets_rate_limits_costs_and_client(self):
+        with (
+            patch(f"{MODULE}.get_bearer_token_provider") as mock_get_token_provider,
+            patch(f"{MODULE}.AzureOpenAI") as mock_azure_openai,
+        ):
+            llm_text_analyser_config = LLMTextAnalyserConfig(
+                model="gpt-5.6-luna",
+                token_rate_limit=2000,
+            )
+            llm_text_analyser = LLMTextAnalyser(llm_text_analyser_config)
+
+        assert llm_text_analyser.config.token_rate_limit == 2000
+        assert llm_text_analyser.config.token_encoding_name == "o200k_base"
+
+        assert llm_text_analyser.input_token_cost == pytest.approx(16 * 1e-8)
+        assert llm_text_analyser.completion_token_cost == pytest.approx(91 * 1e-8)
+
+        # A provider lets the client renew its own token instead of using one that expires
+        client_kwargs = mock_azure_openai.call_args.kwargs
+        assert (
+            client_kwargs["azure_ad_token_provider"]
+            is mock_get_token_provider.return_value
         )
-        llm_text_analyser = LLMTextAnalyser(llm_text_analyser_config)
+        assert "azure_ad_token" not in client_kwargs
 
-    assert llm_text_analyser.config.token_rate_limit == 2000
-    assert llm_text_analyser.config.token_encoding_name == "o200k_base"
+    def test_shares_limits_with_matching_analysers(self):
+        with (
+            patch(f"{MODULE}.get_bearer_token_provider"),
+            patch(f"{MODULE}.AzureOpenAI"),
+        ):
+            first = LLMTextAnalyser(LLMTextAnalyserConfig(model="gpt-5.6-luna"))
+            second = LLMTextAnalyser(LLMTextAnalyserConfig(model="gpt-5.6-luna"))
+            other = LLMTextAnalyser(
+                LLMTextAnalyserConfig(model="gpt-5.6-luna", token_rate_limit=2000)
+            )
 
-    assert llm_text_analyser.input_token_cost == pytest.approx(16 * 1e-8)
-    assert llm_text_analyser.completion_token_cost == pytest.approx(91 * 1e-8)
-
-    # A provider lets the client renew its own token instead of using one that expires
-    client_kwargs = mock_azure_openai.call_args.kwargs
-    assert (
-        client_kwargs["azure_ad_token_provider"] is mock_get_token_provider.return_value
-    )
-    assert "azure_ad_token" not in client_kwargs
+        assert second.request_rate_limiter is first.request_rate_limiter
+        assert second.token_rate_limiter is first.token_rate_limiter
+        assert other.token_rate_limiter is not first.token_rate_limiter
 
 
 class TestSetModelDetails:
