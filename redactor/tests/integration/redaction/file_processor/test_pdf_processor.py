@@ -21,6 +21,7 @@ from tests.utils import (
     SOURCE_PDF,
     assert_instances_to_redact_approx_equal,
     assert_rect_approx_equal,
+    make_pdf_with_pages,
     open_pdf,
 )
 
@@ -825,3 +826,140 @@ class TestSanitise:
             f"{len(leftover)} original content stream(s) are still present in the "
             f"sanitised file as unreferenced objects"
         )
+
+
+RATIONALE_PAGES = (
+    (
+        "Joan Brown of 12 Mill Lane objects to the proposed extension at the rear of "
+        "her neighbour's house. She says that the building would block light to her "
+        "garden and that she was not consulted by the applicant before the plans were "
+        "submitted to the council."
+    ),
+    (
+        "Mary Jones, who lives next door, supports the proposal. She believes that the "
+        "extension will improve the street and says that Joan Brown has misunderstood "
+        "the plans. Councillor Raj Patel attended the site visit and spoke in support."
+    ),
+    (
+        "In conclusion, Joan Brown asks the planning committee to refuse the "
+        "application. Her letter was written on behalf of the residents of Mill Lane, "
+        "and she would be happy to meet an officer at the site to discuss the concerns "
+        "raised."
+    ),
+)
+
+
+def create_rationale_config(**kwargs) -> LLMTextRedactionConfig:
+    return LLMTextRedactionConfig(
+        name="config name",
+        redactor_type="LLMTextRedaction",
+        model="gpt-5.6-luna",
+        role="You redact personal data from planning representations.",
+        task="Find the personal data of members of the public in the text.",
+        redaction_terms=["Names of members of the public", "Home addresses"],
+        do_not_redact=["Names of elected councillors"],
+        include_rationale=True,
+        max_tokens=3000,
+        **kwargs,
+    )
+
+
+def normalise_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+class TestGetRedactionRationale:
+    def test_traces_decisions_to_chunks_and_pages(self):
+        """
+        - Given a three page PDF analysed by an LLM rule in several small chunks, with
+          include_rationale enabled
+        - When I redact the PDF and get the redaction rationale
+        - Then the decisions are kept out of the run metrics, the rule's chunks cover
+          the pages, and the redactions are sorted by first page, with each applied
+          redaction on exactly the pages it is highlighted on in the PDF
+        """
+        config = create_rationale_config(chunk_size=60, chunk_overlap=10)
+        processor = PDFProcessor()
+        redacted = processor.redact(
+            make_pdf_with_pages(*RATIONALE_PAGES), {"redaction_rules": [config]}
+        )
+        [rationale] = processor.get_redaction_rationale()
+
+        summary = processor.get_run_metrics()["text_redaction_summary"]["config name"]
+        assert set(summary) == {"redaction_strings", "n_proposed", "n_applied"}
+
+        assert rationale["rule_name"] == "config name"
+        assert rationale["model"] == "gpt-5.6-luna"
+        assert (rationale["chunk_size"], rationale["chunk_overlap"]) == (60, 10)
+        assert rationale["clauses"] == config.get_clause_legend()
+
+        chunks = rationale["chunks"]
+        assert len(chunks) > 1
+        assert [c["chunk_index"] for c in chunks] == list(range(len(chunks)))
+        assert all(c["status"] == "ok" for c in chunks)
+        assert all(c["pages"] for c in chunks)
+        assert {page for c in chunks for page in c["pages"]} == {1, 2, 3}
+
+        assert rationale["redactions"]
+        first_pages = [r["pages"][0] for r in rationale["redactions"]]
+        assert first_pages == sorted(first_pages)
+
+        highlighted = {}
+        for page in PDFProcessor.get_proposed_redactions(redacted):
+            for annotation in page["annotations"]:
+                highlighted.setdefault(annotation["proposedRedaction"], set()).add(
+                    page["pageNumber"]
+                )
+
+        assert any(r["applied"] for r in rationale["redactions"])
+        for redaction in rationale["redactions"]:
+            assert redaction["pages"]
+            assert isinstance(redaction["applied"], bool)
+            if redaction["applied"]:
+                term_pages = highlighted[" ".join(redaction["text"].split("\n"))]
+                assert set(redaction["pages"]) == term_pages, redaction["text"]
+            for occurrence in redaction["occurrences"]:
+                assert 0 <= occurrence["chunk_index"] < len(chunks)
+                assert occurrence["pages"]
+                assert set(occurrence["pages"]) <= set(redaction["pages"])
+
+        # A name on every page is one redaction traced to several chunks
+        [name] = [
+            r
+            for r in rationale["redactions"]
+            if normalise_whitespace(r["text"]).lower() == "joan brown"
+        ]
+        assert name["pages"] == [1, 2, 3]
+        assert name["chunk_count"] > 1
+        assert len({o["chunk_index"] for o in name["occurrences"]}) > 1
+
+    def test_returns_none_without_include_rationale(self):
+        """
+        - Given an LLM rule with include_rationale left off
+        - When I redact the PDF
+        - Then there is no rationale
+        """
+        config = create_rationale_config(chunk_size=60, chunk_overlap=10).model_copy(
+            update={"include_rationale": False}
+        )
+        processor = PDFProcessor()
+        processor.redact(
+            make_pdf_with_pages(*RATIONALE_PAGES), {"redaction_rules": [config]}
+        )
+
+        assert processor.get_run_metrics()["text_redaction_summary"]["config name"]
+        assert processor.get_redaction_rationale() is None
+
+    def test_returns_none_for_image_rule(self):
+        """
+        - Given an image text rule with include_rationale enabled
+        - When I redact a PDF containing images
+        - Then there is no rationale, since image rules do not return decisions
+        """
+        config = create_config(is_image=True)["redaction_rules"][0].model_copy(
+            update={"include_rationale": True, "max_tokens": 3000}
+        )
+        processor = PDFProcessor()
+        processor.redact(open_pdf(SOURCE_IMAGE_PDF), {"redaction_rules": [config]})
+
+        assert processor.get_redaction_rationale() is None

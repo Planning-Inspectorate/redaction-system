@@ -5,6 +5,7 @@ from io import BytesIO
 from math import isclose
 from pathlib import Path
 
+import pymupdf
 from azure.identity.aio import (
     AzureCliCredential,
     ChainedTokenCredential,
@@ -53,6 +54,16 @@ def open_image(file_name: str) -> BytesIO:
         image_bytes = BytesIO(f.read())
         image = Image.open(image_bytes)
     return image
+
+
+def make_pdf_with_pages(*texts: str) -> BytesIO:
+    doc = pymupdf.open()
+    for text in texts:
+        doc.new_page().insert_textbox(pymupdf.Rect(72, 72, 540, 770), text)
+    file_bytes = BytesIO()
+    doc.save(file_bytes)
+    file_bytes.seek(0)
+    return file_bytes
 
 
 class TestCase:
