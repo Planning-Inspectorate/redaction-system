@@ -313,6 +313,29 @@ class RedactionManager:
         except Exception as e:  # noqa: BLE001
             self.log_exception(e)
 
+    def _save_proposed_redactions(self):
+        try:
+            proposed_redactions_dict = self.file_processor_inst.get_proposed_redactions(
+                self.proposed_redaction_file_data,
+            )
+            if not proposed_redactions_dict:
+                return
+            self.save_dict_to_blob_json(
+                {
+                    "jobID": self.job_id,
+                    "date": datetime.now(tz=UTC).date().isoformat(),
+                    "fileName": self.read_storage_properties.get("blob_path", ""),
+                    "proposedRedactions": proposed_redactions_dict,
+                },
+                self.redaction_storage_io_inst,
+                blob_path=f"{self.folder_for_job}/proposed_redactions.json",
+            )
+            LoggingUtil().log_info(
+                "Saved the proposed redactions in JSON format for analytics"
+            )
+        except Exception as e:  # noqa: BLE001
+            self.log_exception(e)
+
     def redact(self, params: dict[str, Any]) -> dict[str, Any]:
         """
         Perform a redaction using the supplied parameters
@@ -331,41 +354,28 @@ class RedactionManager:
             # Allow the process to skip redaction and just return the read data
             # this should be used just for testing, as a way of quickly verifying the
             # end to end process for connectivity
-            proposed_redaction_file_data = self.file_data
-            proposed_redaction_file_data.seek(0)
+            self.proposed_redaction_file_data = self.file_data
+            self.proposed_redaction_file_data.seek(0)
         else:
             LoggingUtil().log_info("Starting the redaction process")
-            proposed_redaction_file_data = self.file_processor_inst.redact(
+            self.proposed_redaction_file_data = self.file_processor_inst.redact(
                 self.file_data, self.config_cleaned
             )
             LoggingUtil().log_info("Redaction process complete")
             run_metrics = self.file_processor_inst.get_run_metrics()
 
             # Store the proposed redactions in JSON format for analytics
-            proposed_redactions_dict = self.file_processor_inst.get_proposed_redactions(
-                proposed_redaction_file_data,
-            )
-            self.save_dict_to_blob_json(
-                {
-                    "jobID": self.job_id,
-                    "date": datetime.now(tz=UTC).date().isoformat(),
-                    "fileName": self.read_storage_properties.get("blob_path", ""),
-                    "proposedRedactions": proposed_redactions_dict,
-                },
-                self.redaction_storage_io_inst,
-                blob_path=f"{self.folder_for_job}/proposed_redactions.json",
-            )
-            LoggingUtil().log_info(
-                "Saving a copy of the proposed redactions in JSON format for analytics"
-            )
+            self._save_proposed_redactions()
+
+            # Save the redaction rationale if recorded by the processor
             self._save_redaction_rationale(params)
 
         # Store a copy of the proposed redactions in redaction storage
         LoggingUtil().log_info("Saving a copy of the proposed redactions")
         self._write_to_redaction_storage(
-            proposed_redaction_file_data, file_name="proposed"
+            self.proposed_redaction_file_data, file_name="proposed"
         )
-        proposed_redaction_file_data.seek(0)
+        self.proposed_redaction_file_data.seek(0)
 
         # Write the data back to the sender's desired location
         LoggingUtil().log_info(
@@ -375,7 +385,7 @@ class RedactionManager:
             **self.write_storage_properties
         )
         write_io_inst.write(
-            proposed_redaction_file_data, **self.write_storage_properties
+            self.proposed_redaction_file_data, **self.write_storage_properties
         )
         return run_metrics
 
