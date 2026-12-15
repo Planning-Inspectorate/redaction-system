@@ -83,6 +83,13 @@ def get_chunk_id(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+def term_key(text: str) -> str:
+    """Normalise a term so it matches regardless of line breaks, as terms are matched
+    in the PDF with line breaks replaced by spaces
+    """
+    return " ".join(text.split("\n"))
+
+
 def merge_redaction_decisions(
     parsed_responses: list[tuple[int, LLMDetailedRedactionResultFormat]],
 ) -> tuple[tuple[dict, ...], tuple[dict, ...]]:
@@ -153,9 +160,11 @@ def merge_redaction_decisions(
     for merged in (*redactions.values(), *exclusions.values()):
         merged["chunk_count"] = len({o["chunk_index"] for o in merged["occurrences"]})
 
-    # Update the conflict status for each exclusion if it exists in redactions
+    # Update the conflict status for each exclusion if it exists in redactions, matching
+    # on normalised text since the same term may wrap differently across chunks
+    redacted_keys = {term_key(text) for text in redactions}
     for text, merged in exclusions.items():
-        merged["conflicts_with_redaction"] = text in redactions
+        merged["conflicts_with_redaction"] = term_key(text) in redacted_keys
 
     return tuple(redactions.values()), tuple(exclusions.values())
 
