@@ -15,7 +15,7 @@ import pymupdf
 if TYPE_CHECKING:
     from .config import RedactionConfig
 
-from ..analysis import AzureImageAnalyser
+from ..analysis import AzureImageAnalyser, term_key
 from ..monitoring import LoggingUtil, MetricUtil, TimerUtil, log_to_appins
 from ..types import (
     ImageRedactionResult,
@@ -508,16 +508,11 @@ class PDFProcessor(FileProcessor):
             )
         return redaction_instances
 
-    @staticmethod
-    def _term_key(text: str) -> str:
-        # Terms are matched in the PDF with line breaks replaced by spaces
-        return " ".join(text.split("\n"))
-
     def _get_exclusion_terms(self, text_to_redact: list[str]) -> list[str]:
         # Terms also redacted are already located by the redaction pass
         return sorted(
             {
-                self._term_key(decision["text"])
+                term_key(decision["text"])
                 for result in self._llm_text_results
                 for decision in result.excluded_decisions
             }
@@ -745,7 +740,7 @@ class PDFProcessor(FileProcessor):
         term was matched on in the PDF limit each occurrence to the pages of its chunk
         that the term is on. If the term was not matched, the chunks' pages are used
         """
-        term_pages = self._term_pages.get(self._term_key(decision["text"]))
+        term_pages = self._term_pages.get(term_key(decision["text"]))
         occurrences = []
         for occurrence in decision["occurrences"]:
             pages = chunk_pages.get(occurrence["chunk_index"], [])
@@ -791,7 +786,7 @@ class PDFProcessor(FileProcessor):
             }
             redactions = [
                 self._add_pages_to_decision(d, chunk_pages)
-                | {"applied": self._term_key(d["text"]) not in unapplied_terms}
+                | {"applied": term_key(d["text"]) not in unapplied_terms}
                 for d in result.redaction_decisions
             ]
             exclusions = [
@@ -964,7 +959,7 @@ class PDFProcessor(FileProcessor):
             )
         ]
         text_redactions = [
-            self._term_key(redaction_string)
+            term_key(redaction_string)
             for result in text_redaction_results
             for redaction_string in result.redaction_strings
         ]

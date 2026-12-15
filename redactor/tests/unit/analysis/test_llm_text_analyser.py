@@ -246,24 +246,35 @@ class TestMergeRedactionDecisions:
             },
         )
 
-    def test_exclusion_redacted_elsewhere_is_flagged(self):
+    @pytest.mark.parametrize(
+        "excluded_text,redacted_text",
+        [
+            ("Mary Jones", "Mary Jones"),
+            # A term wrapped onto two lines in one chunk is still a conflict
+            ("Mary\nJones", "Mary Jones"),
+        ],
+    )
+    def test_exclusion_redacted_elsewhere_is_flagged(
+        self, excluded_text, redacted_text
+    ):
         """
-        - Given a span that one chunk excludes and another chunk redacts
+        - Given a span that one chunk excludes and another chunk redacts, even if the
+          two differ only by line breaks
         - When I merge their decisions
         - Then the exclusion is kept and flagged as conflicting with a redaction
         """
         first = LLMDetailedRedactionResultFormat(
-            redactions=[], excluded=[_exclusion("Mary Jones")]
+            redactions=[], excluded=[_exclusion(excluded_text)]
         )
         second = LLMDetailedRedactionResultFormat(
-            redactions=[_decision("Mary Jones")], excluded=[]
+            redactions=[_decision(redacted_text)], excluded=[]
         )
 
         redactions, excluded = merge_redaction_decisions([(0, first), (1, second)])
 
-        assert [r["text"] for r in redactions] == ["Mary Jones"]
+        assert [r["text"] for r in redactions] == [redacted_text]
         assert [(e["text"], e["conflicts_with_redaction"]) for e in excluded] == [
-            ("Mary Jones", True)
+            (excluded_text, True)
         ]
 
     def test_ordered_by_chunk_index(self):
