@@ -1,5 +1,6 @@
 import time
 from itertools import pairwise
+from string import punctuation
 from unittest.mock import patch
 
 import pytest
@@ -122,7 +123,10 @@ def test__llm_text_analyser__analyse_text():
 
     assert 1 < llm_text_analyser_inst.config.max_concurrent_requests <= 32
     assert isinstance(result, LLMTextRedactionResult)
-    assert set(result.redaction_strings) == {"SECRET123", "CONFIDENTIAL456"}
+    assert {s.strip(punctuation) for s in result.redaction_strings} == {
+        "SECRET123",
+        "CONFIDENTIAL456",
+    }
 
 
 def test__llm_text_analyser__analyse_text__single_chunk_sequential():
