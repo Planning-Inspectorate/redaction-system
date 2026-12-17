@@ -1,8 +1,9 @@
 import hashlib
 import os
-from concurrent.futures import as_completed
+from collections.abc import Callable
+from concurrent.futures import Future, as_completed
 from io import BytesIO
-from threading import Lock
+from threading import Lock, Semaphore
 from typing import ClassVar
 
 from azure.ai.vision.imageanalysis import ImageAnalysisClient
@@ -25,7 +26,7 @@ from ..monitoring import (
     current_job_state,
     log_to_appins,
 )
-from .utils import RateLimiter, get_max_workers
+from .utils import RateLimiter, get_max_workers, get_worker_process_count
 
 load_dotenv(verbose=True)
 
@@ -41,9 +42,72 @@ def handle_last_retry_error(retry_state):
 class ImageAnalyser:
     CACHE_LOCK = Lock()
     MAX_WORKERS_ENV_VAR: ClassVar[str | None] = None
+    _IN_FLIGHT_REQUESTS: ClassVar[dict[tuple[int, str], Future]] = {}
+    _CALL_LIMITS: ClassVar[dict[type, Semaphore]] = {}
+    _CALL_LIMITS_LOCK: ClassVar[Lock] = Lock()
 
     class EndpointNotSetError(EnvironmentError):
         pass
+
+    @classmethod
+    def _call_limit(cls) -> Semaphore:
+        """Limit the calls to this service across every thread pool using it."""
+        with cls._CALL_LIMITS_LOCK:
+            if cls not in cls._CALL_LIMITS:
+                cls._CALL_LIMITS[cls] = Semaphore(
+                    get_max_workers(env_var=cls.MAX_WORKERS_ENV_VAR)
+                )
+            return cls._CALL_LIMITS[cls]
+
+    @classmethod
+    def _fetch_once(cls, cache: dict, image_hash: str, fetch: Callable):
+        """
+        Return the cached result for the image, calling fetch() in only one thread
+        when several threads miss the cache for the same image at the same time.
+
+        :param dict cache: The cache of results, keyed by image hash
+        :param str image_hash: The content hash of the image
+        :param Callable fetch: Gets the result, or None if it should not be cached
+        """
+        key = (id(cache), image_hash)
+        with cls.CACHE_LOCK:
+            if image_hash in cache:
+                LoggingUtil().log_info("Using cached image analysis result.")
+                return cache[image_hash]
+            future = cls._IN_FLIGHT_REQUESTS.get(key)
+
+            # Check if this thread is the one responsible for fetching the result
+            is_owner = future is None
+            if is_owner:
+                future = cls._IN_FLIGHT_REQUESTS[key] = Future()
+
+        # Wait for the result of the owner thread
+        if not is_owner:
+            LoggingUtil().log_info("Waiting for an in-progress analysis of this image.")
+            return future.result()
+
+        try:
+            # Get the analysis result for this image
+            result = fetch()
+        except BaseException as e:
+            with cls.CACHE_LOCK:
+                # Remove the in-flight request entry for this key since fetching failed
+                del cls._IN_FLIGHT_REQUESTS[key]
+
+            # Notify other threads of the failure
+            future.set_exception(e)
+            raise
+
+        with cls.CACHE_LOCK:
+            if result is not None:
+                cache[image_hash] = result
+            # Remove the in-flight request entry for this key since fetching succeeded
+            del cls._IN_FLIGHT_REQUESTS[key]
+
+        # Notify other threads that the result is available
+        future.set_result(result)
+
+        return result
 
     @classmethod
     def clear_cache(cls):
@@ -214,7 +278,10 @@ class AzureImageAnalyser(ImageAnalyser):
             return
         with cls._RATE_LIMITER_LOCK:
             if cls._RATE_LIMITER is None:
-                cls._RATE_LIMITER = RateLimiter(requests_per_minute)
+                # Each worker process paces its own requests, so split the instance's budget
+                cls._RATE_LIMITER = RateLimiter(
+                    requests_per_minute / get_worker_process_count()
+                )
             rate_limiter = cls._RATE_LIMITER
         rate_limiter.wait()
 
@@ -261,17 +328,12 @@ class AzureImageAnalyser(ImageAnalyser):
                   with confidence above the threshold
         """
         image_hash = cls.get_image_hash(image)
-        cache = cls._get_cache("_IMAGE_FACE_CACHE")
-        with cls.CACHE_LOCK:
-            faces_detected = cache.get(image_hash)
-        if faces_detected is not None:
-            LoggingUtil().log_info("Using cached face detection result.")
-        else:
+
+        def fetch():
             result = cls._azure_vision_analysis(image, [VisualFeatures.PEOPLE])
             if result is None:
-                return ()
-
-            faces_detected = tuple(
+                return None
+            return tuple(
                 {
                     "box": (
                         person.bounding_box.x,
@@ -284,9 +346,10 @@ class AzureImageAnalyser(ImageAnalyser):
                 for person in result.people.list
             )
 
-            # Cache result
-            with cls.CACHE_LOCK:
-                cache[image_hash] = faces_detected
+        cache = cls._get_cache("_IMAGE_FACE_CACHE")
+        faces_detected = cls._fetch_once(cache, image_hash, fetch)
+        if faces_detected is None:
+            return ()
 
         return tuple(
             person["box"]
@@ -334,11 +397,12 @@ class AzureImageAnalyser(ImageAnalyser):
             f"Analysing image using Azure Computer Vision API for features: {visual_features}..."
         )
         try:
-            cls._wait_for_rate_limit()
-            result = cls._get_client().analyze(
-                image_bytes,
-                visual_features,
-            )
+            with cls._call_limit():
+                cls._wait_for_rate_limit()
+                result = cls._get_client().analyze(
+                    image_bytes,
+                    visual_features,
+                )
             return result
         except HttpResponseError as e:
             LoggingUtil().log_exception_with_message(
@@ -373,37 +437,29 @@ class AzureImageAnalyser(ImageAnalyser):
         detected in the image, as a 2D tuple of <word, bounding box>.
         """
         image_hash = cls.get_image_hash(image)
-        cache = cls._get_cache("_IMAGE_TEXT_CACHE")
-        with cls.CACHE_LOCK:
-            text_detected = cache.get(image_hash)
-        if text_detected is not None:
-            LoggingUtil().log_info("Using cached text detection result.")
-            return text_detected
 
-        result = cls._azure_vision_analysis(image, [VisualFeatures.READ])
-        if result is None:
-            return ()
-
-        text_detected = tuple(
-            (
-                word.text,
+        def fetch():
+            result = cls._azure_vision_analysis(image, [VisualFeatures.READ])
+            if result is None:
+                return None
+            return tuple(
                 (
-                    word.bounding_polygon[0].x,
-                    word.bounding_polygon[0].y,
-                    word.bounding_polygon[2].x,
-                    word.bounding_polygon[2].y,
-                ),
+                    word.text,
+                    (
+                        word.bounding_polygon[0].x,
+                        word.bounding_polygon[0].y,
+                        word.bounding_polygon[2].x,
+                        word.bounding_polygon[2].y,
+                    ),
+                )
+                for block in result.read.blocks
+                for line in block.lines
+                for word in line.words
             )
-            for block in result.read.blocks
-            for line in block.lines
-            for word in line.words
-        )
 
-        # Cache result
-        with cls.CACHE_LOCK:
-            cache[image_hash] = text_detected
-
-        return text_detected
+        cache = cls._get_cache("_IMAGE_TEXT_CACHE")
+        text_detected = cls._fetch_once(cache, image_hash, fetch)
+        return () if text_detected is None else text_detected
 
 
 class SignatureDetector(ImageAnalyser):
@@ -476,34 +532,24 @@ class SignatureDetector(ImageAnalyser):
             return ()
 
         image_hash = cls.get_image_hash(image)
-        cache = cls._get_cache("_IMAGE_CACHE")
-        with cls.CACHE_LOCK:
-            cached = cache.get(image_hash)
-        if cached is not None:
-            LoggingUtil().log_info("Using cached signature detection result.")
-            return tuple(
-                cls._get_bounding_box(d)
-                for d in cached
-                if d["score"] >= confidence_threshold
+
+        def fetch():
+            image_bytes = cls._save_image_to_bytes(image)
+            LoggingUtil().log_info(
+                "Analysing image for signatures using signature detector app..."
             )
+            with cls._call_limit():
+                response = post(
+                    f"https://{cls._get_endpoint()}/score",
+                    json={"image": image_bytes.hex(), "threshold": 0.0},
+                    headers={"Content-Type": "application/json"},
+                    timeout=120,
+                )
+            response.raise_for_status()
+            return response.json().get("detections", [])
 
-        image_bytes = cls._save_image_to_bytes(image)
-
-        LoggingUtil().log_info(
-            "Analysing image for signatures using signature detector app..."
-        )
-        response = post(
-            f"https://{cls._get_endpoint()}/score",
-            json={"image": image_bytes.hex(), "threshold": 0.0},
-            headers={"Content-Type": "application/json"},
-            timeout=120,
-        )
-        response.raise_for_status()
-        result = response.json()
-        detections = result.get("detections", [])
-
-        with cls.CACHE_LOCK:
-            cache[image_hash] = detections
+        cache = cls._get_cache("_IMAGE_CACHE")
+        detections = cls._fetch_once(cache, image_hash, fetch)
 
         return tuple(
             cls._get_bounding_box(d)

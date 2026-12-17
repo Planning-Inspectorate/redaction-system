@@ -1,3 +1,5 @@
+import threading
+import time
 from datetime import UTC, datetime
 from io import BytesIO
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ from PIL import Image
 from src.analysis.images import AzureImageAnalyser
 from src.monitoring import LoggingUtil
 from src.redaction.file_processor import NonEnglishContentException, PDFProcessor
+from src.redaction.redactor import ImageRedactor
 from src.redaction.utils.pdf import (
     PDFImageMetadata,
     PDFLineMetadata,
@@ -711,7 +714,11 @@ class TestApplyRule:
         }
         processor._text_redaction_summary = {}
 
-        processor._apply_rule(Mock(redact=Mock(return_value=result)))
+        processor._record_rule_result(
+            rule=Mock(),
+            redaction_result=result,
+            redaction_time=0.0,
+        )
 
         audit_messages = [c.args[0] for c in LoggingUtil.log_audit.call_args_list]
         info_messages = [c.args[0] for c in LoggingUtil.log_info.call_args_list]
@@ -719,6 +726,8 @@ class TestApplyRule:
         assert not any("John Smith" in message for message in info_messages)
         assert processor.redaction_results == [result]
 
+
+class TestRecordRuleResult:
     def test_no_decisions_leaves_summary_unchanged(self):
         result = LLMTextRedactionResult(
             rule_name="names", run_metrics={}, redaction_strings=("Joan Brown",)
@@ -728,7 +737,9 @@ class TestApplyRule:
         processor._text_redaction_summary = {}
         processor.redaction_results = []
 
-        processor._apply_rule(Mock(redact=Mock(return_value=result)))
+        processor._record_rule_result(
+            rule=Mock(), redaction_result=result, redaction_time=0.0
+        )
 
         assert processor._text_redaction_summary["names"] == {
             "redaction_strings": ("Joan Brown",),
@@ -751,7 +762,9 @@ class TestApplyRule:
         processor._text_redaction_summary = {}
         processor.redaction_results = []
 
-        processor._apply_rule(Mock(redact=Mock(return_value=result)))
+        processor._record_rule_result(
+            rule=Mock(), redaction_result=result, redaction_time=0.0
+        )
 
         assert processor._text_redaction_summary["names"] == {
             "redaction_strings": ("Joan Brown",),
@@ -936,6 +949,120 @@ class TestApplyRedactionRules(TestExamineApplyRedactionsBase):
             "text rule": [(1, 0)],
             "image text rule": [(2, 0)],
         }
+
+
+class TestApplyRedactionRulesConcurrently:
+    @staticmethod
+    def result(name):
+        return TextRedactionResult(rule_name=name, run_metrics={}, redaction_strings=())
+
+    def apply_rules(self, redact_functions, image_rules=()):
+        """Apply one rule per function, each of which implements its redact"""
+        rules = []
+        for i in range(len(redact_functions)):
+            rule = Mock(spec=["name", "redactor_type", "text"])
+            rule.name = f"rule {i}"
+            rule.redactor_type = "llm_text"
+            rules.append(rule)
+        redactors = [
+            Mock(spec=ImageRedactor, redact=redact)
+            if i in image_rules
+            else Mock(redact=redact)
+            for i, redact in enumerate(redact_functions)
+        ]
+
+        with patch(
+            "src.redaction.file_processor.RedactorFactory.get",
+            side_effect=[lambda config, r=r: r for r in redactors],
+        ):
+            processor = PDFProcessor()
+            processor.redaction_rules = rules
+            processor.pages_metadata = []
+            processor.pdf_images = []
+            processor._apply_redaction_rules()
+        return processor
+
+    def test_rules_run_at_the_same_time(self):
+        # Each rule waits for the other, so both only finish if they overlap
+        barrier = threading.Barrier(2, timeout=5)
+
+        def redact():
+            barrier.wait()
+            return self.result("rule")
+
+        processor = self.apply_rules([redact, redact])
+
+        assert len(processor.redaction_results) == 2
+
+    def test_results_are_recorded_in_rule_order(self):
+        second_done = threading.Event()
+
+        def redact_first():
+            # Finish after the second rule, which is recorded later
+            second_done.wait(timeout=5)
+            return self.result("first")
+
+        def redact_second():
+            second_done.set()
+            return self.result("second")
+
+        processor = self.apply_rules([redact_first, redact_second])
+
+        assert [r.rule_name for r in processor.redaction_results] == [
+            "first",
+            "second",
+        ]
+
+    def test_raises_the_error_of_the_first_failing_rule(self):
+        second_failed = threading.Event()
+
+        def redact_first():
+            second_failed.wait(timeout=5)
+            raise ValueError("first")
+
+        def redact_second():
+            try:
+                raise ValueError("second")
+            finally:
+                second_failed.set()
+
+        with pytest.raises(ValueError, match="first"):
+            self.apply_rules([redact_first, redact_second])
+
+    def test_rule_max_workers_of_one_runs_rules_one_at_a_time(self, monkeypatch):
+        monkeypatch.setenv("RULE_MAX_WORKERS", "1")
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def redact():
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+            return self.result("rule")
+
+        self.apply_rules([redact, redact, redact])
+
+        assert peak == 1
+
+    def test_image_rules_start_first_but_are_recorded_in_rule_order(self, monkeypatch):
+        monkeypatch.setenv("RULE_MAX_WORKERS", "1")
+        started = []
+
+        def redact(name):
+            started.append(name)
+            return self.result(name)
+
+        processor = self.apply_rules(
+            [lambda: redact("text"), lambda: redact("image")], image_rules={1}
+        )
+
+        assert started == ["image", "text"]
+        assert [r.rule_name for r in processor.redaction_results] == ["text", "image"]
 
 
 class TestExtractPDFTextContent(TestExamineApplyRedactionsBase):
@@ -1247,6 +1374,7 @@ class TestRedact:
             "text_analysis_total_time",
             "image_analysis_total_time",
             "analysis_total_time",
+            "analysis_wall_time",
             "text_redaction_apply_time",
             "image_redaction_apply_time",
             "result_metrics",
