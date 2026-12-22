@@ -88,7 +88,7 @@ ai-dev = [
     "timm>=1.0.28",
     "torch>=2.13.0",
     "torchvision>=0.28.0",
-    "transformers>=5.14.1",
+    "transformers>=5.25.0",
 ]
     
 [tool.ruff.lint.isort]
